@@ -1,0 +1,14 @@
+WOULD WRITE /tmp/tmp.KM6ZJWhiCq/smart_city_interfaces/srv/SetCount.srv
+WOULD WRITE /tmp/tmp.KM6ZJWhiCq/smart_city_interfaces/CMakeLists.txt
+WOULD WRITE /tmp/tmp.KM6ZJWhiCq/smart_city_bringup/config/occupancy_manager.yaml
+No group/master launch changes made. Review the existing buildings.launch.py as described in README.
+WRITE /tmp/tmp.KM6ZJWhiCq/smart_city_interfaces/srv/SetCount.srv
+WRITE /tmp/tmp.KM6ZJWhiCq/smart_city_interfaces/CMakeLists.txt
+WRITE /tmp/tmp.KM6ZJWhiCq/smart_city_bringup/config/occupancy_manager.yaml
+No group/master launch changes made. Review the existing buildings.launch.py as described in README.
+No group/master launch changes made. Review the existing buildings.launch.py as described in README.
+rosidl_generate_interfaces(${PROJECT_NAME}
+  "srv/SetCount.srv"
+  "msg/Occupancy.msg"
+  DEPENDENCIES builtin_interfaces
+)

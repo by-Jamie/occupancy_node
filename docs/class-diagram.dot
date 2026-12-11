@@ -1,0 +1,34 @@
+digraph UML {
+  graph [rankdir=TB, bgcolor="white", pad=0.25, nodesep=0.35, ranksep=0.65, labelloc=t, label="Building Occupancy Manager — class diagram", fontname="DejaVu Sans", fontsize=18];
+  node [shape=record, fontname="DejaVu Sans", fontsize=10, style=filled, fillcolor="#f4f7fb", color="#31465e"];
+  edge [fontname="DejaVu Sans", fontsize=9, color="#31465e"];
+  RosNode [label="rclcpp::Node"];
+  Component [label="«interface»\nSmartCityComponent|+ initialize()\l+ update()\l+ publishData()\l"];
+  System [label="«interface»\nSystemNode|+ registerNode()\l+ publishHealth()\l"];
+  Manager [label="OccupancyManager|− building_: unique_ptr\l− system_: unique_ptr\l− subscriptions / services / timers\l|+ initialize() / update()\l+ publishData() / publishHealth()\l+ registerNode()\l− onFire() / onSecurity() / onEvent()\l− onStatus() / onSetCount()\l", fillcolor="#dceaf5"];
+  Services [label="smart_city::SystemServices|+ startRegistration()\l+ publishHeartbeat()\l+ isRegistered()\l"];
+  Building [label="Building\n«State context»|− settings_: Settings\l− count_: int\l− counters_: vector of unique_ptr\l− state_: unique_ptr\l− fire / lockdown / freshness\l|+ tick() / setCount()\l+ observeFire() / observeSecurity()\l+ observeEvent() / fusedCount()\l− applyState() / transition()\l", fillcolor="#dceaf5"];
+  Settings [label="Settings\n«value object»|+ capacity / thresholds / readings\l+ validate()\l"];
+  Counter [label="«abstract»\nOccupancyCounter|+ count(): int\l+ confidence(): double\l+ setSimulatedCount(int)\l"];
+  State [label="«abstract»\nOccupancyState|+ update(Building&, int)\l+ name(): string\l+ evacuating(): bool\l"];
+  Door [label="DoorCounter|− reading_ / confidence_\l"];
+  Badge [label="BadgeReader|− reading_ / confidence_\l"];
+  Wifi [label="WifiCounter|− reading_ / confidence_\l"];
+  Empty [label="EmptyState"];
+  Partial [label="PartialState"];
+  Full [label="FullState"];
+  Evacuating [label="EvacuatingState"];
+  Subjects [shape=box, style="rounded,filled", label="ROS 2 topics (Observer subjects)\n/security/status · /fire/status · /events/current", fillcolor="#fff3d9"];
+  {rank=same; RosNode; Component; System; Subjects}
+  {RosNode Component System} -> Manager [dir=back, arrowtail=empty];
+  Subjects -> Manager [style=dashed, label="notifies via subscriptions"];
+  Manager -> Services [dir=back, arrowtail=diamond, label="1"];
+  Manager -> Building [dir=back, arrowtail=diamond, label="1"];
+  Building -> Settings [dir=back, arrowtail=diamond, label="1"];
+  Building -> Counter [dir=back, arrowtail=diamond, label="3"];
+  Building -> State [dir=back, arrowtail=diamond, label="1 active"];
+  State -> Building [style=dashed, label="update(context)", constraint=false];
+  {rank=same; Counter; State}
+  Counter -> {Door Badge Wifi} [dir=back, arrowtail=empty];
+  State -> {Empty Partial Full Evacuating} [dir=back, arrowtail=empty];
+}

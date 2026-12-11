@@ -1,0 +1,10 @@
+Python syntax OK: ../integration/apply_shared.py
+Python syntax OK: ../integration/smart_city_bringup/launch/buildings.launch.py
+Python syntax OK: ../occupancy_node/launch/occupancy_manager.launch.py
+Python syntax OK: ../occupancy_node/test/runtime_check.py
+YAML syntax OK: ../integration/smart_city_bringup/config/occupancy_manager.yaml
+YAML syntax OK: ../occupancy_node/config/occupancy_manager.yaml
+package.xml syntax OK
+SVG XML syntax OK: docs/class-diagram.svg
+SVG XML syntax OK: docs/state-diagram.svg
+YAML copies identical

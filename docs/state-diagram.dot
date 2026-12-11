@@ -1,0 +1,24 @@
+digraph State {
+  graph [rankdir=LR, bgcolor="white", pad=0.3, nodesep=0.65, ranksep=0.85, labelloc=t, label="Building occupancy — State pattern", fontname="DejaVu Sans", fontsize=18];
+  node [shape=box, style="rounded,filled", fillcolor="#e6eef7", color="#31465e", fontname="DejaVu Sans", fontsize=11];
+  edge [fontname="DejaVu Sans", fontsize=10, color="#31465e"];
+  start [shape=point, label="", fillcolor="#31465e"];
+  Empty [label="EMPTY\ncount = 0"];
+  Partial [label="PARTIAL\n0 < count < full threshold"];
+  Full [label="FULL\ncount ≥ full threshold"];
+  Evac [label="EVACUATING\nignore entry counts\nsubtract evacuation rate / tick", fillcolor="#f9e3da"];
+  start -> Empty [label="construct, then fuse"];
+  Empty -> Partial [label="0 < n < threshold"];
+  Partial -> Empty [label="n = 0"];
+  Partial -> Full [label="n ≥ threshold"];
+  Full -> Partial [label="0 < n < threshold"];
+  Empty -> Full [label="n ≥ threshold"];
+  Full -> Empty [label="n = 0"];
+  Empty -> Evac [label="new fire alarm", color="#a24732"];
+  Partial -> Evac [label="new fire alarm", color="#a24732"];
+  Full -> Evac [label="new fire alarm", color="#a24732"];
+  Evac -> Evac [label="count > 0 after decrement"];
+  Evac -> Empty [label="count reaches 0"];
+  note [shape=note, style=filled, fillcolor="#fff3d9", label="n = fused count + fresh event addition, bounded by capacity and lockdown.\nFire takes priority. At EMPTY, a latched fire holds count at zero.\nExplicit clear permits new entry. Lockdown is an independent flag."];
+  note -> Evac [style=dotted, arrowhead=none, constraint=false];
+}

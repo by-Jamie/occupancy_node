@@ -1,0 +1,20 @@
+Compiler:
+g++ (Debian 14.2.0-19) 14.2.0
+Command: g++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -Iinclude src/domain.cpp test/test_domain.cpp -o /tmp/occupancy_tests
+PASS weighted fusion
+PASS T1/T2 normal states
+PASS T3 evacuation and stale alarm
+PASS early clear and empty fire
+PASS T4 lockdown and fire priority
+PASS event handling
+PASS validation and health
+7/7 test groups passed
+Command: g++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -fsanitize=undefined -fno-sanitize-recover=all -Iinclude src/domain.cpp test/test_domain.cpp -o /tmp/occupancy_tests_ubsan
+PASS weighted fusion
+PASS T1/T2 normal states
+PASS T3 evacuation and stale alarm
+PASS early clear and empty fire
+PASS T4 lockdown and fire priority
+PASS event handling
+PASS validation and health
+7/7 test groups passed

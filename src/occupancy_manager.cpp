@@ -1,428 +1,192 @@
 #include "occupancy_node/occupancy_manager.hpp"
 
-#include <chrono>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <functional>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
-
+#include "rcl_interfaces/msg/parameter_descriptor.hpp"
 #include "smart_city_interfaces/msg/heartbeat.hpp"
-#include "smart_city_common/topics.hpp"
 
-
+namespace occupancy_node {
+namespace {
 using namespace std::chrono_literals;
-using std::placeholders::_1;
-using std::placeholders::_2;
-
-
-namespace occupancy_node{
-  // Topic names and local event helpers
-  namespace{
-    constexpr char kOccupancyTopic[]  = "/buildings/occupancy";
-    constexpr char kSecurityTopic[]   = "/security/status";
-    constexpr char kFireTopic[]       = "/fire/status";
-    constexpr char kEventTopic[]      = "/events/current";
-    constexpr char kStatusService[]   = "/occupancy/get_status";
-    constexpr char kCountService[]    = "/occupancy/set_count";
-
-    bool eventActive(const smart_city_interfaces::msg::EventInfo & event){
-      return event.status == "ACTIVE" || (event.status.empty() && event.attendance > 0);
-    }
-
-    std::string eventKey(const smart_city_interfaces::msg::EventInfo & event){
-      return event.venue + "\n" + event.event_name;
-    }
+constexpr char kOccupancy[] = "/buildings/occupancy";
+constexpr char kSecurity[] = "/security/status";
+constexpr char kFire[] = "/fire/status";
+constexpr char kEvents[] = "/events/current";
+constexpr char kStatus[] = "/occupancy/get_status";
+constexpr char kSetCount[] = "/occupancy/set_count";
+int checkedInt(std::int64_t value) {
+  if (value < std::numeric_limits<int>::min() || value > std::numeric_limits<int>::max()) {
+    throw std::invalid_argument("integer parameter outside supported range");
   }
+  return static_cast<int>(value);
+}
+}  // namespace
 
+OccupancyManager::OccupancyManager(const rclcpp::NodeOptions& options)
+: rclcpp::Node("occupancy_manager", options) {
+  initialize();
+  registerNode();
+}
 
-  /* Node setup */
-  OccupancyManager::OccupancyManager(const rclcpp::NodeOptions & options): rclcpp::Node("occupancy_manager", options){
-    initialize();
-    registerNode();
+Settings OccupancyManager::readSettings() {
+  Settings s;
+  rcl_interfaces::msg::ParameterDescriptor descriptor;
+  descriptor.read_only = true;
+  descriptor.description = "Startup configuration; restart to change";
+  const auto integer = [&](const std::string& name, int fallback) {
+    return checkedInt(declare_parameter<std::int64_t>(name, fallback, descriptor));
+  };
+  const auto real = [&](const std::string& name, double fallback) {
+    return declare_parameter<double>(name, fallback, descriptor);
+  };
+  student_id_ = integer("student_id", 13);
+  publish_rate_hz_ = real("publish_rate_hz", 1.0);
+  if (student_id_ != 13 || publish_rate_hz_ != 1.0) {
+    throw std::invalid_argument("student_id must be 13 and publish_rate_hz must be 1.0");
   }
-
-
-  int OccupancyManager::integerParameter(const std::string & name, int fallback, int low, int high){
-    const auto value = declare_parameter<std::int64_t>(name, fallback);
-    if (value < low || value > high) {
-      throw std::invalid_argument("invalid parameter: " + name);
-    }
-    return static_cast<int>(value);
+  s.building_id = declare_parameter<std::string>("building_id", s.building_id, descriptor);
+  s.location_aliases = declare_parameter<std::vector<std::string>>(
+    "location_aliases", s.location_aliases, descriptor);
+  s.capacity = integer("capacity", s.capacity);
+  s.full_fraction = real("full_fraction", s.full_fraction);
+  s.evacuation_per_tick = integer("evacuation_per_tick", s.evacuation_per_tick);
+  s.lockdown_severity = integer("lockdown_severity", s.lockdown_severity);
+  s.event_min_attendance = integer("event_min_attendance", s.event_min_attendance);
+  s.event_fraction = real("event_fraction", s.event_fraction);
+  s.stale_after_s = real("stale_after_s", s.stale_after_s);
+  future_tolerance_s_ = real("future_tolerance_s", 0.1);
+  if (!std::isfinite(future_tolerance_s_) || future_tolerance_s_ < 0 || future_tolerance_s_ > 1.0) {
+    throw std::invalid_argument("future_tolerance_s must be in [0, 1]");
   }
+  s.door_count = integer("door_count", s.door_count);
+  s.badge_count = integer("badge_count", s.badge_count);
+  s.wifi_count = integer("wifi_count", s.wifi_count);
+  s.door_confidence = real("door_confidence", s.door_confidence);
+  s.badge_confidence = real("badge_confidence", s.badge_confidence);
+  s.wifi_confidence = real("wifi_confidence", s.wifi_confidence);
+  s.validate();
+  return s;
+}
 
+void OccupancyManager::initialize() {
+  if (building_) { return; }
+  auto settings = readSettings();
+  stale_after_s_ = settings.stale_after_s;
+  building_ = std::make_unique<Building>(std::move(settings));
+  const auto qos = rclcpp::QoS(rclcpp::KeepLast(10)).reliable();
+  occupancy_pub_ = create_publisher<Occupancy>(kOccupancy, qos);
+  security_sub_ = create_subscription<Security>(kSecurity, qos,
+    [this](const Security::ConstSharedPtr msg) { onSecurity(msg); });
+  fire_sub_ = create_subscription<Fire>(kFire, qos,
+    [this](const Fire::ConstSharedPtr msg) { onFire(msg); });
+  event_sub_ = create_subscription<Event>(kEvents, qos,
+    [this](const Event::ConstSharedPtr msg) { onEvent(msg); });
+  status_srv_ = create_service<GetStatus>(kStatus,
+    [this](const std::shared_ptr<GetStatus::Request> req,
+           std::shared_ptr<GetStatus::Response> res) { onStatus(req, res); });
+  count_srv_ = create_service<SetCount>(kSetCount,
+    [this](const std::shared_ptr<SetCount::Request> req,
+           std::shared_ptr<SetCount::Response> res) { onSetCount(req, res); });
+  last_update_ = now();
+  const auto period = std::chrono::duration_cast<std::chrono::nanoseconds>(
+    std::chrono::duration<double>(1.0 / publish_rate_hz_));
+  update_timer_ = create_wall_timer(period, [this] { update(); });
+  heartbeat_timer_ = create_wall_timer(1s, [this] { publishHealth(); });
+  RCLCPP_INFO(get_logger(), "Managing %s (capacity %d)", building_->id().c_str(), building_->capacity());
+}
 
+void OccupancyManager::registerNode() {
+  if (system_) { return; }
+  smart_city::NodeDescription description;
+  description.node_name = get_name();
+  description.student_id = student_id_;
+  description.published_topics = {kOccupancy};
+  description.subscribed_topics = {kSecurity, kFire, kEvents};
+  system_ = std::make_unique<smart_city::SystemServices>(this, std::move(description));
+  system_->startRegistration();
+}
 
-  void OccupancyManager::initialize(){
-    loadParameters();
-    initializeCounters();
-    configureParameterCallback();
-    initializeCommunication();
-    initializeTimers();
-
-    RCLCPP_INFO(get_logger(), "%s initialised (student %d, %.1f Hz, building %s)",
-      get_name(), student_id_, publish_rate_hz_, building_->id().c_str());
+double OccupancyManager::monotonicNow() const {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() - started_).count();
+}
+std::optional<double> OccupancyManager::receivedTime(const builtin_interfaces::msg::Time& stamp) {
+  const double receipt = monotonicNow();
+  if (stamp.sec == 0 && stamp.nanosec == 0) { return receipt; }
+  if (stamp.sec < 0 || stamp.nanosec >= 1000000000U) { return std::nullopt; }
+  const double age = (now() - rclcpp::Time(stamp, get_clock()->get_clock_type())).seconds();
+  // Allow configured clock skew; reject clearly future/stale messages.
+  if (age < -future_tolerance_s_ || age > stale_after_s_) { return std::nullopt; }
+  return receipt - std::max(0.0, age);
+}
+void OccupancyManager::onSecurity(const Security::ConstSharedPtr msg) {
+  const auto received = receivedTime(msg->stamp);
+  const auto severity = static_cast<std::int64_t>(msg->severity);
+  if (received && severity >= 0 && severity <= 10) {
+    building_->observeSecurity(msg->location, static_cast<int>(severity), *received);
   }
-
-
-
-  void OccupancyManager::loadParameters(){
-    const int max_int             = std::numeric_limits<int>::max();
-    student_id_                   = integerParameter("student_id", 13, 13, 13);
-    publish_rate_hz_              = declare_parameter<double>("publish_rate_hz", 1.0);
-    const auto id                 = declare_parameter<std::string>("building_id", "Engineering");
-    aliases_                      = declare_parameter<std::vector<std::string>>("building_aliases", {"Building A"});
-    const int capacity            = integerParameter("capacity", 1500, 1, max_int);
-    const double full_fraction    = declare_parameter<double>("full_fraction", 0.9);
-    const double evacuation_rate  = declare_parameter<double>("evacuation_rate_per_s", 100.0);
-    reference_count_              = integerParameter("initial_count", 100, 0, capacity);
-
-    lockdown_severity_      = integerParameter("lockdown_severity", 7, 0, 10);
-    event_min_attendance_   = integerParameter("event_min_attendance", 100, 1, max_int);
-    event_fraction_         = declare_parameter<double>("event_attendance_fraction", 1.0);
-
-
-    if (!std::isfinite(publish_rate_hz_) ||
-        publish_rate_hz_ < 1.0 ||
-        publish_rate_hz_ > 100.0 ||
-        !std::isfinite(event_fraction_) ||
-        event_fraction_ <= 0.0 ||
-        event_fraction_ > 1.0){
-      throw std::invalid_argument("invalid publish rate or event attendance fraction");
-    }
-
-    building_ = std::make_unique<Building>(id, capacity, full_fraction, evacuation_rate);
+}
+void OccupancyManager::onFire(const Fire::ConstSharedPtr msg) {
+  const auto received = receivedTime(msg->stamp);
+  if (received) { building_->observeFire(msg->zone, msg->alarm_active, *received); }
+}
+void OccupancyManager::onEvent(const Event::ConstSharedPtr msg) {
+  const auto received = receivedTime(msg->stamp);
+  const auto attendance = static_cast<std::int64_t>(msg->attendance);
+  if (received && attendance >= 0 && attendance <= std::numeric_limits<int>::max()) {
+    building_->observeEvent(msg->venue, static_cast<int>(attendance), msg->status, *received);
   }
-
-
-
-  void OccupancyManager::initializeCounters(){
-    const int capacity  = building_->capacity();
-    const int max_int   = std::numeric_limits<int>::max();
-
-    const double door_conf  = declare_parameter<double>("door_confidence", 0.9);
-    const double badge_conf = declare_parameter<double>("badge_confidence", 0.8);
-    const double wifi_conf  = declare_parameter<double>("wifi_confidence", 0.6);
-    const int door_bias     = integerParameter("door_bias", 0, -capacity, capacity);
-    const int badge_bias    = integerParameter("badge_bias", -6, -capacity, capacity);
-    const int wifi_bias     = integerParameter("wifi_bias", 8, -capacity, capacity);
-    const int devices       = integerParameter("wifi_devices_per_person", 2, 1, max_int);
-
-    counters_.add(std::make_unique<DoorCounter>(door_conf, door_bias));
-    counters_.add(std::make_unique<BadgeReader>(badge_conf, badge_bias));
-    counters_.add(std::make_unique<WifiCounter>(wifi_conf, wifi_bias, devices));
+}
+void OccupancyManager::update() {
+  const auto before = building_->state();
+  building_->tick(monotonicNow());
+  last_update_ = now();
+  if (before != building_->state()) {
+    RCLCPP_INFO(get_logger(), "%s -> %s (count %d)", before.c_str(), building_->state().c_str(), building_->count());
   }
-
-
-
-  void OccupancyManager::configureParameterCallback(){
-    // Model parameters are loaded at startup, not partially applied during a run.
-    const std::vector<std::string> model_params = {
-      "student_id", "publish_rate_hz", "building_id", "building_aliases", "capacity",
-      "full_fraction", "evacuation_rate_per_s", "initial_count", "lockdown_severity",
-      "event_min_attendance", "event_attendance_fraction", "door_confidence",
-      "badge_confidence", "wifi_confidence", "door_bias", "badge_bias", "wifi_bias",
-      "wifi_devices_per_person"
-    };
-
-    param_cb_handle_ = add_on_set_parameters_callback(
-      [model_params](const std::vector<rclcpp::Parameter> & parameters) {
-        rcl_interfaces::msg::SetParametersResult result;
-        result.successful = true;
-        for (const auto & p : parameters) {
-          for (const auto & name : model_params) {
-            if (p.get_name() == name) {
-              result.successful = false;
-              result.reason = name + " is a startup parameter; edit YAML and restart";
-              return result;
-            }
-          }
-        }
-        return result;
-      });
-  }
-
-
-
-  void OccupancyManager::initializeCommunication(){
-    occupancy_pub_ = create_publisher<Occupancy>(kOccupancyTopic, smart_city::DEFAULT_QOS_DEPTH);
-
-    security_sub_ = create_subscription<SecurityStatus>(kSecurityTopic, smart_city::DEFAULT_QOS_DEPTH,
-      std::bind(&OccupancyManager::onSecurity, this, _1));
-
-    fire_sub_ = create_subscription<FireStatus>(kFireTopic, smart_city::DEFAULT_QOS_DEPTH,
-      std::bind(&OccupancyManager::onFire, this, _1));
-
-    event_sub_ = create_subscription<EventInfo>(kEventTopic, smart_city::DEFAULT_QOS_DEPTH,
-      std::bind(&OccupancyManager::onEvent, this, _1));
-
-    status_srv_ = create_service<GetStatus>(kStatusService,
-      std::bind(&OccupancyManager::onGetStatus, this, _1, _2));
-
-    count_srv_ = create_service<SetCount>(kCountService,
-      std::bind(&OccupancyManager::onSetCount, this, _1, _2));
-  }
-
-
-
-  void OccupancyManager::initializeTimers(){
-    building_->update(counters_.estimate(reference_count_), 0.0);
-    last_update_ = now();
-
-    const auto period = std::chrono::duration<double>(1.0 / publish_rate_hz_);
-    update_timer_ = create_wall_timer(std::chrono::duration_cast<std::chrono::nanoseconds>(period),
-      [this]() { update(); });
-    heartbeat_timer_ = create_wall_timer(1s, [this]() { publishHealth(); });
-  }
-
-
-
-  /* Incoming data validation and health */
-  bool OccupancyManager::fresh(const Seen & seen) const{
-    if (!seen) {
-      return false;
-    }
-    const double age = (now() - *seen).seconds();
-    return age >= 0.0 && age <= smart_city::STALE_AFTER_S;
-  }
-
-
-
-  bool OccupancyManager::record(const builtin_interfaces::msg::Time & stamp, Seen & destination){
-    const auto received = now();
-    if (stamp.sec < 0 || stamp.nanosec >= 1000000000U) {
-      return false;
-    }
-
-    const rclcpp::Time source(stamp, received.get_clock_type());
-    rclcpp::Time effective = received;
-
-    // Unstamped CLI messages use their arrival time.
-    if (source.nanoseconds() != 0) {
-      if (source > received || (received - source).seconds() > smart_city::STALE_AFTER_S) {
-        return false;
-      }
-      effective = source;
-    }
-
-    // Reject out-of-order messages.
-    if (destination && effective < *destination && *destination <= received) {
-      return false;
-    }
-    destination = effective;
-    return true;
-  }
-
-
-
-  bool OccupancyManager::healthy() const{
-    return fresh(security_seen_) && fresh(fire_seen_) && fresh(event_seen_);
-  }
-
-
-
-  bool OccupancyManager::matches(const std::string & location) const{
-    if (location == building_->id()) {
-      return true;
-    }
-
-    for (const auto & alias : aliases_) {
-      if (location == alias) {
-        return true;
-      }
-    }
-
-    return false;
-  }
-
-
-
-  /* Subscriber callbacks - Observer pattern */
-  void OccupancyManager::onSecurity(const SecurityStatus::ConstSharedPtr msg){
-    if (!record(msg->stamp, security_seen_) || !matches(msg->location)) {
-      return;
-    }
-    // Only an explicit fresh matching lower-severity report clears a lockdown.
-    building_->setLockdown(static_cast<int>(msg->severity) >= lockdown_severity_);
-  }
-
-
-
-  void OccupancyManager::onFire(const FireStatus::ConstSharedPtr msg){
-    if (!record(msg->stamp, fire_seen_) || !matches(msg->zone)) {
-      return;
-    }
-    building_->setFireAlarm(msg->alarm_active);
-    if (msg->alarm_active && !building_->isEvacuating()) {
-      // Enter the emergency state immediately without waiting for the next timer.
-      building_->update(building_->count(), 0.0);
-      reference_count_ = 0;
-      exact_count_ = true;
-      suppressEvent();
-    }
-  }
-
-
-
-  void OccupancyManager::onEvent(const EventInfo::ConstSharedPtr msg){
-    if (!record(msg->stamp, event_seen_) || !matches(msg->venue)) {
-      return;
-    }
-
-    managed_event_seen_ = event_seen_;
-
-    // Clear suppression when the event ends or a different event arrives
-    if (!eventActive(*msg) || (suppressed_event_ && *suppressed_event_ != eventKey(*msg))) {
-      suppressed_event_.reset();
-    }
-    managed_event_ = *msg;
-    if (building_->isEvacuating()) {
-      suppressEvent();
-    }
-  }
-
-
-
-  /* Event occupancy */
-  // Prevent an active event from refilling the building after evacuation or injection.
-  void OccupancyManager::suppressEvent(){
-    if (managed_event_ && eventActive(*managed_event_)) {
-      suppressed_event_ = eventKey(*managed_event_);
-    }
-  }
-
-
-  int OccupancyManager::eventContribution() const{
-    if (!fresh(managed_event_seen_) || !managed_event_ || !eventActive(*managed_event_)) {
-      return 0;
-    }
-
-    if (suppressed_event_ && *suppressed_event_ == eventKey(*managed_event_)){
-      return 0;
-    }
-
-    const auto attendance = managed_event_->attendance;
-    if (static_cast<std::int64_t>(attendance) < event_min_attendance_){
-      return 0;
-    }
-
-    const double contribution = std::round(attendance * event_fraction_);
-    if (contribution > building_->capacity()) {
-      return building_->capacity();
-    }
-
-    return static_cast<int>(contribution);
-  }
-
-
-
-  /* Periodic update and publishing */
-  void OccupancyManager::update(){
-    if (building_->isEvacuating() || building_->fireAlarm()) {
-      reference_count_ = 0;
-      exact_count_ = true;
-      suppressEvent();
-    }
-    // Event attendance is an absolute contribution, not added repeatedly each tick.
-    const std::int64_t total = static_cast<std::int64_t>(reference_count_) + eventContribution();
-    int target = building_->capacity();
-    if (total < target) {
-      target = static_cast<int>(total);
-    }
-    const int estimated_count = counters_.estimate(target, exact_count_);
-    const double seconds = 1.0 / publish_rate_hz_;
-
-    building_->update(estimated_count, seconds);
-    last_update_ = now();
-    publishData();
-  }
-
-
-
-  void OccupancyManager::publishData(){
-    Occupancy msg;
-    msg.stamp = now();
-    msg.building_id = building_->id();
-    msg.occupant_count = building_->count();
-    msg.capacity = building_->capacity();
-    msg.state = building_->stateName();
-    msg.lockdown = building_->lockdown();
-    occupancy_pub_->publish(msg);
-  }
-
-
-  /* Dashboard registration and heartbeat */
-  void OccupancyManager::registerNode(){
-    smart_city::NodeDescription description;
-    description.node_name = get_name();
-    description.student_id = student_id_;
-    description.published_topics = {kOccupancyTopic};
-    description.subscribed_topics = {kSecurityTopic, kFireTopic, kEventTopic};
-    system_ = std::make_unique<smart_city::SystemServices>(this, std::move(description));
-    system_->startRegistration();
-  }
-
-
-  void OccupancyManager::publishHealth(){
-    using smart_city_interfaces::msg::Heartbeat;
-    if (system_) {
-      system_->publishHeartbeat(healthy() ? Heartbeat::STATUS_OK : Heartbeat::STATUS_DEGRADED);
-    }
-  }
-
-
-  /* Service callbacks */
-  void OccupancyManager::onGetStatus(const std::shared_ptr<GetStatus::Request> /*request*/,
-    std::shared_ptr<GetStatus::Response> response){
-    std::ostringstream text;
-    text << "building="     << building_->id() << ", count=" << building_->count()
-         << ", capacity="   << building_->capacity() << ", state=" << building_->stateName()
-         << ", lockdown="   << (building_->lockdown() ? "true" : "false")
-         << ", fire_alarm=" << (building_->fireAlarm() ? "true" : "false")
-         << ", security="   << (fresh(security_seen_) ? "fresh" : "stale/none")
-         << ", fire="       << (fresh(fire_seen_) ? "fresh" : "stale/none")
-         << ", events="     << (fresh(event_seen_) ? "fresh" : "stale/none")
-         << ", registered=" << (system_ && system_->isRegistered() ? "yes" : "no");
-
-    response->node_name = get_name();
-    response->healthy = healthy();
-    response->status_text = text.str();
-    response->last_update = last_update_;
-  }
-
-  
-
-  void OccupancyManager::onSetCount(const std::shared_ptr<SetCount::Request> request,
-    std::shared_ptr<SetCount::Response> response){
-    response->success = false;
-    if (!matches(request->building_id)) {
-      response->message = "unknown building";
-      return;
-    }
-
-    if (request->occupant_count < 0 || request->occupant_count > building_->capacity()) {
-      response->message = "count must be within building capacity";
-      return;
-    }
-
-    if (building_->isEvacuating() || building_->fireAlarm()) {
-      response->message = "count injection disabled during evacuation";
-      return;
-    }
-
-    if (building_->lockdown() && request->occupant_count > building_->count()) {
-      response->message = "entry restricted during lockdown";
-      return;
-    }
-
-    reference_count_ = request->occupant_count;
-    exact_count_ = true;
-    suppressEvent();
-    building_->update(counters_.estimate(reference_count_, true), 0.0);
-    last_update_ = now();
-    response->success = true;
-    response->message = "occupancy set to " + std::to_string(building_->count());
-  }
+  publishData();
+}
+void OccupancyManager::publishData() {
+  Occupancy msg;
+  msg.stamp = now();
+  msg.building_id = building_->id();
+  msg.occupant_count = building_->count();
+  msg.capacity = building_->capacity();
+  msg.state = building_->state();
+  msg.lockdown = building_->lockdown();
+  occupancy_pub_->publish(msg);
+}
+bool OccupancyManager::healthy() const { return building_->healthy(monotonicNow()); }
+void OccupancyManager::publishHealth() {
+  using smart_city_interfaces::msg::Heartbeat;
+  if (system_) { system_->publishHeartbeat(healthy() ? Heartbeat::STATUS_OK : Heartbeat::STATUS_DEGRADED); }
+}
+void OccupancyManager::onStatus(const std::shared_ptr<GetStatus::Request>,
+                                std::shared_ptr<GetStatus::Response> response) {
+  const double t = monotonicNow();
+  const auto freshness = [](bool fresh) { return fresh ? "fresh" : "stale/none"; };
+  std::ostringstream text;
+  text << "building=" << building_->id() << " count=" << building_->count()
+       << " capacity=" << building_->capacity() << " state=" << building_->state()
+       << " lockdown=" << (building_->lockdown() ? "true" : "false")
+       << " fire_active=" << (building_->fireActive() ? "true" : "false")
+       << " fire=" << freshness(building_->fireFresh(t))
+       << " security=" << freshness(building_->securityFresh(t))
+       << " events=" << freshness(building_->eventFresh(t))
+       << " registered=" << (system_ && system_->isRegistered() ? "yes" : "no");
+  response->node_name = get_name();
+  response->healthy = building_->healthy(t);
+  response->status_text = text.str();
+  response->last_update = last_update_;
+}
+void OccupancyManager::onSetCount(const std::shared_ptr<SetCount::Request> request,
+                                  std::shared_ptr<SetCount::Response> response) {
+  response->success = building_->setCount(request->building_id, request->count,
+    monotonicNow(), response->message);
+  if (response->success) { last_update_ = now(); }
+}
 }  // namespace occupancy_node

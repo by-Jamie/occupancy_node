@@ -3,18 +3,18 @@
     student_id: 13
     publish_rate_hz: 1.0
     building_id: Engineering
-    building_aliases: [Building A]
+    location_aliases: [Building A]
     capacity: 1500
-    initial_count: 100
     full_fraction: 0.9
-    evacuation_rate_per_s: 100.0
+    evacuation_per_tick: 100
     lockdown_severity: 7
     event_min_attendance: 100
-    event_attendance_fraction: 1.0
-    door_confidence: 0.9
-    badge_confidence: 0.8
-    wifi_confidence: 0.6
-    door_bias: 0
-    badge_bias: -6
-    wifi_bias: 8
-    wifi_devices_per_person: 2
+    event_fraction: 0.5
+    stale_after_s: 3.0
+    future_tolerance_s: 0.1
+    door_count: 300
+    badge_count: 290
+    wifi_count: 315
+    door_confidence: 0.5
+    badge_confidence: 0.3
+    wifi_confidence: 0.2
